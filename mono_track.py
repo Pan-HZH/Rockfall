@@ -15,6 +15,7 @@ os.environ.setdefault("YOLO_AUTOINSTALL", "false")
 import cv2
 import numpy as np
 
+from rock_tracker import RockTracker, fuse
 from motion import FrameClock, SEGMENT_FIELDS, TrackHistory
 
 ROOT = Path(__file__).resolve().parent
@@ -48,6 +49,38 @@ def read_frames(cap, clock):
 def batches(frames, batch_size):
     while batch := list(islice(frames, batch_size)):
         yield batch
+
+
+def detect_candidates(model, people, frames, args, stats):
+    """两种输入尺度都返回原图坐标。只有落石候选所在帧需要做人员识别。"""
+    opts = dict(classes=[0], device=args.device, verbose=False)
+    if args.fp16:
+        opts["quantize"] = 16
+
+    def predict(net, images, size, conf):
+        results = net.predict(images, batch=len(images), imgsz=size, conf=conf, **opts)
+        return [r.boxes.data[:, :5].cpu().tolist() for r in results]
+
+    main = predict(model, frames, 640, args.conf)
+    extra = (predict(model, frames, args.detail_size, args.conf)
+             if args.detail_size else [()] * len(frames))
+    persons = {}
+    if people is not None:
+        active = [i for i in range(len(frames)) if main[i] or extra[i]]
+        if active:
+            human = predict(people, [frames[i] for i in active], 640, .25)
+            persons = dict(zip(active, human, strict=True))
+    return [fuse(a, b, persons.get(i, ()), frames[i].shape, stats)
+            for i, (a, b) in enumerate(zip(main, extra, strict=True))]
+
+
+def track_candidates(tracker, index, detections, shape, links, stats):
+    for tid, raw, box, linked in tracker.update(index, detections, shape):
+        x1, y1, x2, y2 = map(round, box[:4])
+        links.writerow((index, tid, raw, int(linked)))
+        if linked:
+            stats["relinks"] += 1
+        yield tid, (x1, y1, x2, y2), round(box[4], 4), (x1+x2)/2, (y1+y2)/2
 
 
 def infer_batch(model, people, frames, args):
@@ -104,19 +137,30 @@ def draw(frame, row, history):
 
 
 def process(batch_iter, model, people, args, folder, fps, writer):
-    stats = Counter(frames=0, observations=0, person_filtered=0, invalid_boxes=0)
+    tracker = None if args.fast else RockTracker(fps, args.conf)
+    stats = Counter(frames=0, observations=0, person_filtered=0, invalid_boxes=0,
+                    duplicates_removed=0, detail_selected=0, relinks=0)
     with (folder / "tracks.csv").open("w", newline="", encoding="utf-8-sig") as tracks, \
-            (folder / "segments.csv").open("w", newline="", encoding="utf-8-sig") as segments:
+            (folder / "segments.csv").open("w", newline="", encoding="utf-8-sig") as segments, \
+            (folder / "associations.csv").open("w", newline="", encoding="utf-8-sig") as assoc:
+        links = csv.writer(assoc)
+        links.writerow(("frame", "track_id", "bytetrack_id", "relinked"))
         table = csv.DictWriter(tracks, fieldnames=FIELDS)
         table.writeheader()
         summary = csv.writer(segments)
         summary.writerow(SEGMENT_FIELDS)
         history = TrackHistory(fps, summary.writerow)
         for batch in batch_iter:
-            results = infer_batch(model, people, [frame for _, _, frame in batch], args)
-            for (index, t, frame), (boxes, persons) in zip(batch, results, strict=True):
+            frames = [frame for _, _, frame in batch]
+            results = (infer_batch(model, people, frames, args) if args.fast
+                       else detect_candidates(model, people, frames, args, stats))
+            for (index, t, frame), result in zip(batch, results, strict=True):
                 history.expire(t)
-                for tid, rect, score, cx, cy in observations(boxes, persons, stats):
+                items = (observations(*result, stats) if args.fast else
+                         track_candidates(tracker, index, result, frame.shape, links, stats))
+                for tid, rect, score, cx, cy in items:
+                    if args.fast:
+                        links.writerow((index, tid, tid, 0))
                     speed, trail = history.record(tid, index, t, cx, cy, score)
                     row = dict(zip(FIELDS, (index, round(t, 6), tid, *rect, score, cx, cy, speed),
                                    strict=True))
@@ -156,7 +200,7 @@ def run(args):
     folders = []
     for video in args.videos:
         # 同一路逐批保持 ID，不同视频只复用网络，每次重置跟踪器及编号。
-        if model.predictor is not None:
+        if args.fast and model.predictor is not None:
             for tracker in model.predictor.trackers:
                 tracker.reset()
         print(f"正在处理 {video.name}", flush=True)
@@ -206,7 +250,8 @@ def run_video(video, model, people, args, batch_size):
         "person_weights_sha256": sha256(args.person_weights) if people is not None else None,
         "device": str(model.predictor.device), "ultralytics": ultralytics.__version__,
         "batch": batch_size, "fp16": bool(model.predictor.model.fp16), "conf": args.conf,
-        "tracker": "bytetrack.yaml", "imgsz": 640,
+        "tracker": "bytetrack.yaml" if args.fast else "ByteTrack + StableIDs",
+        "imgsz": 640, "detail_size": args.detail_size, "fast": args.fast,
         "fps": fps, "size": size, "expected_frames": expected, "timestamp_fallbacks": clock.fallbacks,
         **stats, "processing_seconds": round(elapsed, 3), "processing_fps": round(stats["frames"] / elapsed, 2),
     }
@@ -222,13 +267,27 @@ def main():
     parser.add_argument("videos", type=Path, nargs="+", help="一个或多个原始视频，分别输出，编号独立")
     parser.add_argument("--weights", type=Path, default=ROOT / "weights" / "best.pt")
     parser.add_argument("--out", type=Path, default=ROOT / "runs", help="输出根目录")
-    parser.add_argument("--conf", type=float, default=0.15, help="落石检测置信度")
+    parser.add_argument("--conf", type=float, help="候选框阈值，增强模式默认 0.10，快速模式 0.15")
+    parser.add_argument("--fast", action="store_true", help="沿用上一版 640 单尺度跟踪，默认关闭行人过滤")
+    parser.add_argument("--detail-size", type=int, help="增强模式小目标输入长边，默认 960，0 关闭")
     parser.add_argument("--device", help="例如 cpu 或 0，默认由 YOLO 选择")
     parser.add_argument("--batch", type=int, help="每批帧数，CUDA 默认 8，CPU 默认 1。显存不足时设 1")
     parser.add_argument("--fp16", action="store_true", help="可选 CUDA 半精度，可能改变临界检测结果")
-    parser.add_argument("--person-weights", type=Path, help="可选 COCO 行人权重，默认不启用")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--person-weights", type=Path, help="替换 COCO 人员模型")
+    group.add_argument("--no-person", action="store_true", help="关闭人员过滤以做对照")
     parser.add_argument("--no-video", action="store_true", help="仅保存 CSV 和运行记录")
     args = parser.parse_args()
+    if args.conf is None:
+        args.conf = .15 if args.fast else .10
+    if args.fast and args.detail_size:
+        parser.error("--fast 不与高分辨率补检同时使用")
+    if args.detail_size is None:
+        args.detail_size = 0 if args.fast else 960
+    if args.detail_size and (args.detail_size <= 640 or args.detail_size % 32):
+        parser.error("--detail-size 应为大于 640 的 32 倍数，或 0")
+    if not args.fast and not args.no_person and args.person_weights is None:
+        args.person_weights = ROOT / "weights" / "yolov8s.pt"
     if not 0 < args.conf <= 1:
         parser.error("--conf 应大于 0 且不超过 1")
     if args.batch is not None and args.batch < 1:
