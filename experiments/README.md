@@ -25,4 +25,4 @@ python experiments/train_blur.py
 
 - `cache_best.py site` 和 `cache_last.py focus` 分别读取对应训练目录中的 best.pt 与 last.pt。需要原视频、test4_data.json 和图像素材。生成预测缓存后再次执行会跳过已有记录。
 - `python experiments/review.py` 用于核对已经保存的原版7段、原版加测、最终复测、兼容复测、test4_data.json 和 focuspred/test4_data.json。它核对输入、输出和配套权重的哈希，并对本次试验约定的片段生成对照页及 CSV。使用不同视频时请修改抽查坐标、文件名及标注说明。
-- 以上数据与模型二进制均单独存储。只进行检测或单元测试无需历史实验文件。
+- 当前推理使用的三个模型已放入 [weights](../weights/README.md)。训练集、原始视频、历史检查点和预测缓存单独存储。只进行检测或单元测试无需历史实验文件。

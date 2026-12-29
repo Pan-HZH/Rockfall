@@ -23,6 +23,9 @@ dist/
 
 # Data and artifacts
 *.pt
+!/weights/best.pt
+!/weights/slope_small.pt
+!/weights/yolov8s.pt
 *.pth
 *.onnx
 *.engine
