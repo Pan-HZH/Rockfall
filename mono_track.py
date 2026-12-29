@@ -51,8 +51,8 @@ def batches(frames, batch_size):
         yield batch
 
 
-def detect_candidates(model, people, frames, args, stats):
-    """两种输入尺度都返回原图坐标。只有落石候选所在帧需要做人员识别。"""
+def detect_candidates(model, people, detail, frames, args, stats):
+    """主检测与小目标补检都返回原图坐标。只有落石候选所在帧需要做人员识别。"""
     opts = dict(classes=[0], device=args.device, verbose=False)
     if args.fp16:
         opts["quantize"] = 16
@@ -62,7 +62,7 @@ def detect_candidates(model, people, frames, args, stats):
         return [r.boxes.data[:, :5].cpu().tolist() for r in results]
 
     main = predict(model, frames, 640, args.conf)
-    extra = (predict(model, frames, args.detail_size, args.conf)
+    extra = (predict(detail, frames, args.detail_size, args.conf)
              if args.detail_size else [()] * len(frames))
     persons = {}
     if people is not None:
@@ -136,8 +136,8 @@ def draw(frame, row, history):
         cv2.putText(frame, text, anchor, cv2.FONT_HERSHEY_SIMPLEX, 0.53, pen, width, cv2.LINE_AA)
 
 
-def process(batch_iter, model, people, args, folder, fps, writer):
-    tracker = None if args.fast else RockTracker(fps, args.conf)
+def process(batch_iter, model, people, detail, args, folder, fps, writer):
+    tracker = None if args.fast else RockTracker(fps, args.conf, args.start_conf)
     stats = Counter(frames=0, observations=0, person_filtered=0, invalid_boxes=0,
                     duplicates_removed=0, detail_selected=0, relinks=0)
     with (folder / "tracks.csv").open("w", newline="", encoding="utf-8-sig") as tracks, \
@@ -153,7 +153,7 @@ def process(batch_iter, model, people, args, folder, fps, writer):
         for batch in batch_iter:
             frames = [frame for _, _, frame in batch]
             results = (infer_batch(model, people, frames, args) if args.fast
-                       else detect_candidates(model, people, frames, args, stats))
+                       else detect_candidates(model, people, detail, frames, args, stats))
             for (index, t, frame), result in zip(batch, results, strict=True):
                 history.expire(t)
                 items = (observations(*result, stats) if args.fast else
@@ -176,7 +176,7 @@ def process(batch_iter, model, people, args, folder, fps, writer):
 
 
 def run(args):
-    for path in (*args.videos, args.weights, args.person_weights):
+    for path in (*args.videos, args.weights, args.person_weights, args.detail_weights):
         if path is not None and not path.is_file():
             raise FileNotFoundError(f"找不到文件：{path}")
     try:
@@ -193,6 +193,11 @@ def run(args):
     model = YOLO(str(args.weights))
     if model.task != "detect" or len(model.names) != 1 or 0 not in model.names:
         raise ValueError("请使用类别 0 为落石的单类别检测模型。")
+    detail = model
+    if args.detail_weights:
+        detail = YOLO(str(args.detail_weights))
+        if detail.task != "detect" or detail.names.get(0) != "rockfall":
+            raise ValueError("专项补检模型的类别 0 应为 rockfall。")
     people = YOLO(str(args.person_weights)) if args.person_weights else None
     if people is not None and (people.task != "detect" or people.names.get(0) != "person"):
         raise ValueError("行人模型的类别 0 应为 person。")
@@ -204,11 +209,11 @@ def run(args):
             for tracker in model.predictor.trackers:
                 tracker.reset()
         print(f"正在处理 {video.name}", flush=True)
-        folders.append(run_video(video, model, people, args, batch_size))
+        folders.append(run_video(video, model, people, detail, args, batch_size))
     return folders
 
 
-def run_video(video, model, people, args, batch_size):
+def run_video(video, model, people, detail, args, batch_size):
     import ultralytics
 
     cap = cv2.VideoCapture(str(video))
@@ -234,7 +239,7 @@ def run_video(video, model, people, args, batch_size):
         print(f"输入 {size[0]}×{size[1]}，{fps:.3f} fps，每批 {batch_size} 帧。", flush=True)
         start = time.perf_counter()
         batch_iter = batches(chain((first,), stream), batch_size)
-        stats = process(batch_iter, model, people, args, pending, fps, writer)
+        stats = process(batch_iter, model, people, detail, args, pending, fps, writer)
     finally:
         cap.release()
         if writer is not None:
@@ -252,6 +257,9 @@ def run_video(video, model, people, args, batch_size):
         "batch": batch_size, "fp16": bool(model.predictor.model.fp16), "conf": args.conf,
         "tracker": "bytetrack.yaml" if args.fast else "ByteTrack + StableIDs",
         "imgsz": 640, "detail_size": args.detail_size, "fast": args.fast,
+        "detail_weights": args.detail_weights.name if args.detail_weights else None,
+        "detail_weights_sha256": sha256(args.detail_weights) if args.detail_weights else None,
+        "new_track_thresh": args.start_conf if not args.fast else None,
         "fps": fps, "size": size, "expected_frames": expected, "timestamp_fallbacks": clock.fallbacks,
         **stats, "processing_seconds": round(elapsed, 3), "processing_fps": round(stats["frames"] / elapsed, 2),
     }
@@ -265,11 +273,11 @@ def run_video(video, model, people, args, batch_size):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("videos", type=Path, nargs="+", help="一个或多个原始视频，分别输出，编号独立")
-    parser.add_argument("--weights", type=Path, default=ROOT / "weights" / "best.pt")
+    parser.add_argument("--weights", type=Path, help="自选主模型，默认使用 best.pt")
     parser.add_argument("--out", type=Path, default=ROOT / "runs", help="输出根目录")
     parser.add_argument("--conf", type=float, help="候选框阈值，增强模式默认 0.10，快速模式 0.15")
     parser.add_argument("--fast", action="store_true", help="沿用上一版 640 单尺度跟踪，默认关闭行人过滤")
-    parser.add_argument("--detail-size", type=int, help="增强模式小目标输入长边，默认 960，0 关闭")
+    parser.add_argument("--detail-size", type=int, help="默认 640 使用专项补检，960 用主模型放大补检，0 关闭")
     parser.add_argument("--device", help="例如 cpu 或 0，默认由 YOLO 选择")
     parser.add_argument("--batch", type=int, help="每批帧数，CUDA 默认 8，CPU 默认 1。显存不足时设 1")
     parser.add_argument("--fp16", action="store_true", help="可选 CUDA 半精度，可能改变临界检测结果")
@@ -283,9 +291,12 @@ def main():
     if args.fast and args.detail_size:
         parser.error("--fast 不与高分辨率补检同时使用")
     if args.detail_size is None:
-        args.detail_size = 0 if args.fast else 960
-    if args.detail_size and (args.detail_size <= 640 or args.detail_size % 32):
-        parser.error("--detail-size 应为大于 640 的 32 倍数，或 0")
+        args.detail_size = 0 if args.fast else (960 if args.weights else 640)
+    if args.detail_size and (args.detail_size < 640 or args.detail_size % 32):
+        parser.error("--detail-size 应为不小于 640 的 32 倍数，或 0")
+    args.weights = args.weights or ROOT / "weights" / "best.pt"
+    args.detail_weights = ROOT / "weights" / "slope_small.pt" if args.detail_size == 640 else None
+    args.start_conf = max(args.conf, .35 if args.detail_weights else .25)
     if not args.fast and not args.no_person and args.person_weights is None:
         args.person_weights = ROOT / "weights" / "yolov8s.pt"
     if not 0 < args.conf <= 1:
