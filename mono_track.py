@@ -1,51 +1,88 @@
-"""单路视频落石检测与二维跟踪。只记录已观测到的目标，不外推未来轨迹。"""
+"""单路落石检测与二维跟踪，支持顺序批处理，不外推未来轨迹。"""
 import argparse
 import csv
+import hashlib
+import json
 import math
 import os
-from collections import deque
+import time
+from collections import Counter
 from datetime import datetime
+from itertools import chain, islice
 from pathlib import Path
 
 os.environ.setdefault("YOLO_AUTOINSTALL", "false")
 import cv2
 import numpy as np
 
+from motion import FrameClock, SEGMENT_FIELDS, TrackHistory
+
 ROOT = Path(__file__).resolve().parent
 FIELDS = ("frame", "time_s", "track_id", "x1", "y1", "x2", "y2", "conf",
           "cx_px", "cy_px", "speed_px_s")
 
 
-def speed_px_s(history):
-    """按最近 5～8 次观测的实际时间拟合图像速度，跨较长缺测不计算。"""
-    if len(history) < 5:
-        return ""
-    points = np.asarray(list(history)[-8:], dtype=float)
-    t = points[:, 0] - points[:, 0].mean()
-    if t @ t < 1e-12:
-        return ""
-    vx, vy = (t @ points[:, 1:]) / (t @ t)
-    return round(math.hypot(vx, vy), 2)
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def observations(model, frame, people, conf, device):
-    """每帧调用一次，ByteTrack 在同一视频中保持 ID。"""
-    boxes = model.track(frame, persist=True, tracker="bytetrack.yaml", imgsz=640,
-                        conf=conf, classes=[0], device=device, verbose=False)[0].boxes
-    if boxes is None or boxes.id is None:
-        return
-    persons = []
+def read_frames(cap, clock):
+    """解码时立即读对应时间戳，不能在整批解码后再取。"""
+    size = None
+    index = 0
+    while True:
+        ok, image = cap.read()
+        if not ok:
+            if index == 0:
+                raise ValueError("无法读取视频首帧，请检查路径和编码。")
+            return
+        if size is None:
+            size = image.shape[:2]
+        elif image.shape[:2] != size:
+            raise ValueError(f"第 {index} 帧分辨率改变，请先把视频分段。")
+        yield index, clock.advance(cap.get(cv2.CAP_PROP_POS_MSEC)), image
+        index += 1
+
+
+def batches(frames, batch_size):
+    while batch := list(islice(frames, batch_size)):
+        yield batch
+
+
+def infer_batch(model, people, frames, args):
+    """同一路视频的一组连续画面共用一个 ByteTrack，空帧也参与更新。"""
+    options = dict(imgsz=640, classes=[0], device=args.device, verbose=False)
+    if args.fp16:
+        options["quantize"] = 16
+    results = model.track(frames, persist=True, tracker="bytetrack.yaml",
+                          batch=len(frames), conf=args.conf, **options)
+    boxes = [r.boxes.cpu() if r.boxes is not None and r.boxes.id is not None else None
+             for r in results]
+    persons = {}
     if people is not None:
-        result = people.predict(frame, imgsz=640, conf=0.25, classes=[0],
-                                device=device, verbose=False)[0]
-        persons = result.boxes.xyxy.cpu().tolist()
-    boxes = boxes.cpu()
-    for tid, rect, score in zip(boxes.id.tolist(), boxes.xyxy.tolist(), boxes.conf.tolist()):
+        # 只在存在落石跟踪框的帧上启动第二个模型，按原批次下标映射回来。
+        indices = [i for i, box in enumerate(boxes) if box is not None]
+        if indices:
+            detections = people.predict([frames[i] for i in indices], conf=0.25,
+                                        batch=len(indices), **options)
+            persons = {i: r.boxes.xyxy.cpu().tolist()
+                       for i, r in zip(indices, detections, strict=True)}
+    return [(box, persons.get(i, ())) for i, box in enumerate(boxes)]
+
+
+def observations(boxes, persons, stats):
+    if boxes is None:
+        return
+    for tid, rect, score in zip(boxes.id.tolist(), boxes.xyxy.tolist(),
+                                boxes.conf.tolist(), strict=True):
         x1, y1, x2, y2 = map(round, rect)
         if x2 <= x1 or y2 <= y1:
+            stats["invalid_boxes"] += 1
             continue
         cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
         if any(a <= cx <= c and b <= cy <= d for a, b, c, d in persons):
+            stats["person_filtered"] += 1
             continue
         yield int(tid), (x1, y1, x2, y2), round(score, 4), cx, cy
 
@@ -53,8 +90,8 @@ def observations(model, frame, people, conf, device):
 def draw(frame, row, history):
     tid = row["track_id"]
     color = ((57, 228, 255), (255, 186, 55), (108, 229, 114), (212, 114, 255))[tid % 4]
-    line = np.asarray([(round(x), round(y)) for _, x, y in history], dtype=np.int32)
-    if len(line) >= 2:
+    if len(history) >= 2:
+        line = np.asarray([(round(x), round(y)) for _, x, y in history], dtype=np.int32)
         cv2.polylines(frame, [line], False, color, 2, cv2.LINE_AA)
     x1, y1, x2, y2 = (row[key] for key in ("x1", "y1", "x2", "y2"))
     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
@@ -66,86 +103,140 @@ def draw(frame, row, history):
         cv2.putText(frame, text, anchor, cv2.FONT_HERSHEY_SIMPLEX, 0.53, pen, width, cv2.LINE_AA)
 
 
+def process(batch_iter, model, people, args, folder, fps, writer):
+    stats = Counter(frames=0, observations=0, person_filtered=0, invalid_boxes=0)
+    with (folder / "tracks.csv").open("w", newline="", encoding="utf-8-sig") as tracks, \
+            (folder / "segments.csv").open("w", newline="", encoding="utf-8-sig") as segments:
+        table = csv.DictWriter(tracks, fieldnames=FIELDS)
+        table.writeheader()
+        summary = csv.writer(segments)
+        summary.writerow(SEGMENT_FIELDS)
+        history = TrackHistory(fps, summary.writerow)
+        for batch in batch_iter:
+            results = infer_batch(model, people, [frame for _, _, frame in batch], args)
+            for (index, t, frame), (boxes, persons) in zip(batch, results, strict=True):
+                history.expire(t)
+                for tid, rect, score, cx, cy in observations(boxes, persons, stats):
+                    speed, trail = history.record(tid, index, t, cx, cy, score)
+                    row = dict(zip(FIELDS, (index, round(t, 6), tid, *rect, score, cx, cy, speed),
+                                   strict=True))
+                    table.writerow(row)
+                    stats["observations"] += 1
+                    if writer is not None:
+                        draw(frame, row, trail)
+                if writer is not None:
+                    writer.write(frame)
+                stats["frames"] += 1
+        history.expire()
+    return stats
+
+
 def run(args):
-    for path in (args.video, args.weights, args.person_weights):
+    for path in (*args.videos, args.weights, args.person_weights):
         if path is not None and not path.is_file():
             raise FileNotFoundError(f"找不到文件：{path}")
     try:
-        import lap  # ByteTrack 的关联求解依赖
+        import lap  # noqa: F401  ByteTrack 依赖，避免运行时联网安装
     except ImportError as exc:
-        raise RuntimeError("当前解释器缺少 lap，请切换到 yolov8 环境或安装 requirements.txt。") from exc
+        raise RuntimeError("缺少 lap，请切换到 yolov8 环境或安装 requirements.txt。") from exc
+    import torch
     from ultralytics import YOLO
+
+    gpu = args.device != "cpu" and torch.cuda.is_available()
+    if args.fp16 and not gpu:
+        raise ValueError("--fp16 需要 CUDA 显卡。")
+    batch_size = args.batch or (8 if gpu else 1)
     model = YOLO(str(args.weights))
+    if model.task != "detect" or len(model.names) != 1 or 0 not in model.names:
+        raise ValueError("请使用类别 0 为落石的单类别检测模型。")
     people = YOLO(str(args.person_weights)) if args.person_weights else None
-    if people is not None and people.names[0] != "person":
+    if people is not None and (people.task != "detect" or people.names.get(0) != "person"):
         raise ValueError("行人模型的类别 0 应为 person。")
-    cap = cv2.VideoCapture(str(args.video))
+
+    folders = []
+    for video in args.videos:
+        # 同一路逐批保持 ID，不同视频只复用网络，每次重置跟踪器及编号。
+        if model.predictor is not None:
+            for tracker in model.predictor.trackers:
+                tracker.reset()
+        print(f"正在处理 {video.name}", flush=True)
+        folders.append(run_video(video, model, people, args, batch_size))
+    return folders
+
+
+def run_video(video, model, people, args, batch_size):
+    import ultralytics
+
+    cap = cv2.VideoCapture(str(video))
     writer = None
-    histories = {}
-    count, frame_idx, last_t = 0, 0, -1.0
     try:
-        ok, frame = cap.read()
-        if not ok:
-            raise ValueError("无法读取视频首帧，请检查路径和编码。")
+        if not cap.isOpened():
+            raise ValueError("无法打开视频，请检查文件格式和路径。")
         fps = cap.get(cv2.CAP_PROP_FPS)
-        if not math.isfinite(fps) or fps <= 0:
-            raise ValueError("无法读取有效帧率，请检查视频。")
-        size = frame.shape[1], frame.shape[0]
-        folder = args.out / (args.video.stem + "_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
-        folder.mkdir(parents=True, exist_ok=False)
+        clock = FrameClock(fps)
+        expected = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        expected = round(expected) if math.isfinite(expected) and expected > 0 else None
+        stream = read_frames(cap, clock)
+        first = next(stream)
+        size = first[2].shape[1], first[2].shape[0]
+        folder = args.out / (video.stem + "_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+        pending = folder.with_name(folder.name + ".partial")
+        pending.mkdir(parents=True, exist_ok=False)
         if not args.no_video:
-            writer = cv2.VideoWriter(str(folder / "tracked.mp4"),
+            writer = cv2.VideoWriter(str(pending / "tracked.mp4"),
                                      cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
             if not writer.isOpened():
-                raise RuntimeError("无法创建 MP4，可用 --no-video 只导出 CSV。")
-        print(f"输入 {size[0]}×{size[1]}，{fps:.3f} fps。输出至 {folder}", flush=True)
-        with (folder / "tracks.csv").open("w", newline="", encoding="utf-8-sig") as handle:
-            table = csv.DictWriter(handle, fieldnames=FIELDS)
-            table.writeheader()
-            while ok:
-                t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
-                if not math.isfinite(t) or t < 0 or t <= last_t:
-                    t = 0.0 if frame_idx == 0 else last_t + 1 / fps
-                last_t = t
-                for tid in list(histories):
-                    if t - histories[tid][-1][0] > max(0.25, 3 / fps):
-                        del histories[tid]
-                for tid, rect, score, cx, cy in observations(model, frame, people, args.conf, args.device):
-                    history = histories.setdefault(tid, deque(maxlen=max(8, math.ceil(fps) + 1)))
-                    history.append((t, cx, cy))
-                    while len(history) > 1 and t - history[0][0] > 1.0:
-                        history.popleft()
-                    row = dict(zip(FIELDS, (frame_idx, round(t, 6), tid, *rect, score,
-                                            cx, cy, speed_px_s(history))))
-                    table.writerow(row)
-                    count += 1
-                    if writer is not None:
-                        draw(frame, row, history)
-                if writer is not None:
-                    writer.write(frame)
-                frame_idx += 1
-                ok, frame = cap.read()
-        print(f"已读取 {frame_idx} 帧，记录 {count} 个目标框。")
-        return folder
+                raise RuntimeError("无法创建 MP4，可用 --no-video 仅导出数据。")
+        print(f"输入 {size[0]}×{size[1]}，{fps:.3f} fps，每批 {batch_size} 帧。", flush=True)
+        start = time.perf_counter()
+        batch_iter = batches(chain((first,), stream), batch_size)
+        stats = process(batch_iter, model, people, args, pending, fps, writer)
     finally:
         cap.release()
         if writer is not None:
             writer.release()
 
+    elapsed = time.perf_counter() - start
+    if expected and stats["frames"] != expected:
+        print(f"注意：视频声明 {expected} 帧，实际读到 {stats['frames']} 帧，请检查有无截断。")
+    metadata = {
+        "video": video.name, "video_sha256": sha256(video),
+        "tracks_sha256": sha256(pending / "tracks.csv"),
+        "weights": args.weights.name, "weights_sha256": sha256(args.weights),
+        "person_weights_sha256": sha256(args.person_weights) if people is not None else None,
+        "device": str(model.predictor.device), "ultralytics": ultralytics.__version__,
+        "batch": batch_size, "fp16": bool(model.predictor.model.fp16), "conf": args.conf,
+        "tracker": "bytetrack.yaml", "imgsz": 640,
+        "fps": fps, "size": size, "expected_frames": expected, "timestamp_fallbacks": clock.fallbacks,
+        **stats, "processing_seconds": round(elapsed, 3), "processing_fps": round(stats["frames"] / elapsed, 2),
+    }
+    (pending / "run.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    pending.rename(folder)
+    print(f"已处理 {stats['frames']} 帧，记录 {stats['observations']} 个目标框，"
+          f"处理速度 {metadata['processing_fps']} 帧/秒。输出至 {folder}")
+    return folder
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("video", type=Path, help="单个未标注的视频文件")
+    parser.add_argument("videos", type=Path, nargs="+", help="一个或多个原始视频，分别输出，编号独立")
     parser.add_argument("--weights", type=Path, default=ROOT / "weights" / "best.pt")
     parser.add_argument("--out", type=Path, default=ROOT / "runs", help="输出根目录")
     parser.add_argument("--conf", type=float, default=0.15, help="落石检测置信度")
     parser.add_argument("--device", help="例如 cpu 或 0，默认由 YOLO 选择")
+    parser.add_argument("--batch", type=int, help="每批帧数，CUDA 默认 8，CPU 默认 1。显存不足时设 1")
+    parser.add_argument("--fp16", action="store_true", help="可选 CUDA 半精度，可能改变临界检测结果")
     parser.add_argument("--person-weights", type=Path, help="可选 COCO 行人权重，默认不启用")
-    parser.add_argument("--no-video", action="store_true", help="仅写 CSV")
+    parser.add_argument("--no-video", action="store_true", help="仅保存 CSV 和运行记录")
     args = parser.parse_args()
     if not 0 < args.conf <= 1:
         parser.error("--conf 应大于 0 且不超过 1")
-    run(args)
+    if args.batch is not None and args.batch < 1:
+        parser.error("--batch 必须是正整数")
+    try:
+        run(args)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

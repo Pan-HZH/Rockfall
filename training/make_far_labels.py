@@ -1,10 +1,52 @@
 """从指定目标最早几帧回推候选框，仅生成供人工复核的独立副本。"""
 import argparse
 import csv
+import hashlib
+import heapq
+import json
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+
+def check_source(video, csv_path):
+    """有运行记录时逐一核对原视频和轨迹，防止不同视频的同名 ID 混用。"""
+    record = csv_path.with_name("run.json")
+    if not record.exists():
+        print("旧版结果缺少 run.json，无法校验，请确认 CSV 与原视频对应。")
+        return
+    meta = json.loads(record.read_text(encoding="utf-8-sig"))
+    for file, key in ((video, "video_sha256"), (csv_path, "tracks_sha256")):
+        if key not in meta:
+            raise ValueError(f"运行记录缺少 {key}，请使用完整的运行目录。")
+        with file.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != meta[key]:
+            raise ValueError(f"{file.name} 与该次运行记录不一致，请核对原视频和 tracks.csv。")
+
+
+def earliest(csv_path, tid):
+    """即使 CSV 未按帧排序，也只保留指定 ID 最早的六次观测。"""
+    with csv_path.open(encoding="utf-8-sig", newline="") as handle:
+        rows = csv.DictReader(handle)
+        required = {"track_id", "frame", "cx_px", "cy_px", "x1", "y1", "x2", "y2"}
+        missing = required.difference(rows.fieldnames or ())
+        if missing:
+            raise ValueError(f"CSV 缺少列 {sorted(missing)}")
+        matches = (r for r in rows if int(r["track_id"]) == tid)
+        track = heapq.nsmallest(6, matches, key=lambda r: int(r["frame"]))
+    if len(track) < 6:
+        raise ValueError("此编号少于 6 次观测，不宜回推")
+    fs = np.array([int(r["frame"]) for r in track])
+    if not np.all(np.isin(np.diff(fs), (1, 2))) or fs[0] <= 0:
+        raise ValueError("起始帧号重复、间隔过大或没有更早帧可补")
+    xy = np.array([[float(r["cx_px"]), float(r["cy_px"])] for r in track])
+    dims = np.array([[int(r["x2"]) - int(r["x1"]), int(r["y2"]) - int(r["y1"])]
+                     for r in track])
+    if not np.isfinite(xy).all() or np.any(dims <= 0):
+        raise ValueError("目标坐标或框尺寸无效")
+    return fs, xy, dims
 
 
 def main():
@@ -21,20 +63,13 @@ def main():
         p.error("待审核目录已存在，请另选目录")
     if not args.csv.is_file() or not args.video.is_file():
         p.error("请检查视频和 CSV 路径")
-    with args.csv.open(encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.DictReader(handle))
-    track = sorted((r for r in rows if int(r["track_id"]) == args.id),
-                   key=lambda r: int(r["frame"]))[:6]
-    if len(track) < 6:
-        p.error("此编号少于 6 次观测，不宜回推")
-    fs = np.array([int(r["frame"]) for r in track])
-    if np.any(np.diff(fs) > 2) or fs[0] <= 0:
-        p.error("起始观测不连续或没有更早帧可补")
-    xy = np.array([[float(r["cx_px"]), float(r["cy_px"])] for r in track])
+    try:
+        check_source(args.video, args.csv)
+        fs, xy, dims = earliest(args.csv, args.id)
+    except (TypeError, OSError, ValueError) as exc:
+        p.error(str(exc))
     slope, start = np.linalg.lstsq(np.column_stack((fs - fs[0], np.ones(len(fs)))),
                                    xy, rcond=None)[0]
-    dims = np.array([[int(r["x2"]) - int(r["x1"]), int(r["y2"]) - int(r["y1"])]
-                     for r in track])
     half_w, half_h = np.median(dims, axis=0) / 2
     first = max(0, int(fs[0]) - args.frames)
     cap = cv2.VideoCapture(str(args.video))
