@@ -1,0 +1,8 @@
+# 使用 Python 3.11。需要 NVIDIA 显卡加速时，先准备适配显卡的 PyTorch。
+ultralytics==8.4.115
+lap==0.5.13
+opencv-python==5.0.0.93
+numpy==2.4.6
+torch==2.11.0
+torchvision==0.26.0
+polars==1.43.2
